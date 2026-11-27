@@ -1,190 +1,410 @@
-import socket
-import sys
-import json
-import threading
 import random
-from hero import Hero
-import time 
-
-PORT = int(sys.argv[1])
-TOKEN_1 = sys.argv[2]
-TOKEN_2 = sys.argv[3]
-HERO1_JSON = sys.argv[4]
-HERO2_JSON = sys.argv[5]
-
-HOST = "0.0.0.0"
-
-hero1 = Hero.from_json(HERO1_JSON)
-hero2 = Hero.from_json(HERO2_JSON)
+import socket
+import select
+import time
 
 
+class ServerBattle:
 
-print(f"[BATTLE] Instance started on port {PORT}")
-print(f"[BATTLE] Except fighters: {hero1.name} vs {hero2.name}")
+    MOVE_TIMEOUT = 60
 
-expected_players = {
-    TOKEN_1: {"conn": None, "hero": hero1, "name": hero1.name},
-    TOKEN_2: {"conn": None, "hero": hero2, "name": hero2.name}
-}
+    def __init__(self, match_point, player1, player2):
 
-current_round_moves = {
-    TOKEN_1: None,
-    TOKEN_2: None
-}
+        if not isinstance(match_point, int) or match_point <= 0:
+            raise ValueError("Invalid match point")
 
-battle_lock = threading.Lock()
+        self.__validate_player(player1, "player1")
+        self.__validate_player(player2, "player2")
 
-battle_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-battle_server.bind((HOST, PORT))
-battle_server.listen()
+        if player1["connection"] is player2["connection"]:
+            raise ValueError("Players cannot share one connection")
 
-print(f"[BATTLE] Waiting for 2 players to authenticate...")
+        self.match_point = match_point
 
-def execute_round_logic(t1, t2, move1, move2):
-    p1 = expected_players[t1]
-    p2 = expected_players[t2]
+        self.player1 = player1
+        self.player2 = player2
 
-    h1 = p1["hero"]
-    h2 = p2["hero"]
+        self.hero1 = player1["hero"]
+        self.hero2 = player2["hero"]
 
-    report = f"\n--- ROUND RESULTS ---\n"
-    report += f"{h1.name}: {move1.upper()} | {h2.name}: {move2.upper()}\n"
+        print(
+            f"[BATTLE {self.match_point}] "
+            f"{self.hero1.name} vs {self.hero2.name}"
+        )
 
-    if move1 == "attack" and move2 == "attack":
-        
-        if h1.attack > h2.attack:
-            diff = h1.attack - h2.attack
-            h2.health -= diff
-            report += f"{h1.name} broke through! {h2.name} takes {diff} DMG. \n"
-        
-        elif h2.attack > h1.attack:
-            diff = h2.attack - h1.attack
-            h1.health -= diff
-            report += f"{h2.name} broke through! {h1.name} takes {diff} DMG\n"
-        else:
-            report += "Draw! Both attacks clashed. 0 DMG taken.\n"
+    @staticmethod
+    def __validate_player(player, argument_name):
 
-    elif move1 == "dodge" and move2 == "dodge":
-        h1.health -= 5
-        h2.health -= 5
-        report += "Both players dodged! -5HP each due to fatigue.\n"
+        if not isinstance(player, dict):
+            raise TypeError(f"{argument_name} must be a dictionary")
 
-    elif move1 == "attack" and move2 == "dodge":
-        if random.randint(1,100) <= h2.dodge:
-            report += f"{h2.name} successfully dodged {h1.name}'s attack\n"
-        else:
-            h2.health -= h1.attack
-            report += f"{h2.name} failed to dodge! Takes full {h1.attack} DMG from{h1.name}.\n"
+        required_keys = ("connection", "hero", "buffer")
 
-    elif move1 == "dodge" and move2 == "attack":
-        if random.randint(1, 100) <= h1.dodge:
-            report += f"{h1.name} successfully dodge {h2.name}'s attack!\n"
-        else:
-            h1.health -= h2.attack
-            report += f"{h1.name} failed to dodge! Takes full {h2.attack} DMG from {h2.name}.\n"
+        for key in required_keys:
+            if key not in player:
+                raise ValueError(
+                    f"{argument_name} is missing: {key}"
+                )
 
-    report += f"STATUS: {h1.name} ({h1.health} HP) | {h2.name} ({h2.health} HP)\n"
+        if not isinstance(player["connection"], socket.socket):
+            raise TypeError(
+                f"{argument_name} connection must be a socket"
+            )
 
-    game_over = False
-    if h1.health <= 0 or h2.health <= 0:
-        game_over = True
-        report += "\n=== GAME OVER ===\n"
-        if h1.health <= 0 and h2.health <= 0:
-            report += "It's a tie! Both fell in battle.\n"
-        elif h1.health <= 0:
-            report += f"Winner: {h2.name}!\n"
-        else:
-            report += f"Winner: {h1.name}!\n"             
+        if not isinstance(player["buffer"], bytearray):
+            raise TypeError(
+                f"{argument_name} buffer must be a bytearray"
+            )
 
-    p1["conn"].send(report.encode())
-    p2["conn"].send(report.encode())
+        hero = player["hero"]
 
-    if game_over:
-        print("[BATTLE] Battle finished. Shuting down instance.")
-        p1["conn"].close()
-        p2["conn"].close()
-        sys.exit(0)
+        for attribute in ("name", "attack", "health", "dodge"):
+            if not hasattr(hero, attribute):
+                raise ValueError(
+                    f"{argument_name} hero is missing: {attribute}"
+                )
 
-    print("[BATTLE] Round processed. Moves reset for next round.")
+    def send_message(self, player, message):
 
-def handle_battle_client(player_token):
-    player_data = expected_players[player_token]
-    conn = player_data["conn"]
-    name = player_data["name"]
+        data = (message + "\n").encode("utf-8")
 
-    print(f"[BATTLE] Thread started for player: {name}")
+        player["connection"].sendall(data)
 
-    while True:
+    @staticmethod
+    def extract_line(player):
+
+        buffer = player["buffer"]
+
+        if b"\n" not in buffer:
+            return None
+
+        line, _, remaining = buffer.partition(b"\n")
+
+        player["buffer"] = bytearray(remaining)
+
+        return line.decode("utf-8").strip()
+
+    def receive_moves_simultaneously(self):
+
+        players = {
+            self.player1["connection"]: self.player1,
+            self.player2["connection"]: self.player2
+        }
+
+        moves = {}
+
+        names = {
+            self.player1["connection"]: "move1",
+            self.player2["connection"]: "move2"
+        }
+
+        for player in (self.player1, self.player2):
+            self.send_message(player, "CHOOSE_MOVE")
+
+        deadline = time.monotonic() + self.MOVE_TIMEOUT
+
+        while len(moves) < 2:
+
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                raise TimeoutError(
+                    "Player move timeout"
+                )
+
+            active_sockets = [
+                sock for sock in players
+                if names[sock] not in moves
+            ]
+
+            readable, _, exceptional = select.select(
+                active_sockets,
+                [],
+                active_sockets,
+                remaining
+            )
+
+            if exceptional:
+                raise ConnectionError("Socket error")
+
+            if not readable:
+                raise TimeoutError("Player move timeout")
+
+            for sock in readable:
+
+                player = players[sock]
+
+                data = sock.recv(4096)
+
+                if not data:
+                    raise ConnectionError(
+                        f"{player['hero'].name} disconnected"
+                    )
+
+                player["buffer"].extend(data)
+
+                while True:
+
+                    line = self.extract_line(player)
+
+                    if line is None:
+                        break
+
+                    move = line.lower()
+
+                    if move not in ("attack", "dodge"):
+
+                        self.send_message(
+                            player,
+                            "Invalid move! Choose attack or dodge."
+                        )
+
+                        self.send_message(
+                            player,
+                            "CHOOSE_MOVE"
+                        )
+
+                        continue
+
+                    key = names[sock]
+
+                    if key not in moves:
+
+                        moves[key] = move
+
+                        print(
+                            f"[BATTLE {self.match_point}] "
+                            f"{player['hero'].name}: {move}"
+                        )
+
+                    break
+
+        return moves["move1"], moves["move2"]
+
+    def execute_round_logic(self, move1, move2):
+
+        h1 = self.hero1
+        h2 = self.hero2
+
+        report = "\n--- ROUND RESULTS ---\n"
+
+        report += f"{h1.name}: {move1.upper()} | "
+        report += f"{h2.name}: {move2.upper()}\n"
+
+        if move1 == "attack" and move2 == "attack":
+
+            if h1.attack > h2.attack:
+
+                damage = h1.attack - h2.attack
+                h2.health -= damage
+
+                report += (
+                    f"{h1.name} broke through! "
+                    f"{h2.name} takes {damage} DMG.\n"
+                )
+
+            elif h2.attack > h1.attack:
+
+                damage = h2.attack - h1.attack
+                h1.health -= damage
+
+                report += (
+                    f"{h2.name} broke through! "
+                    f"{h1.name} takes {damage} DMG.\n"
+                )
+
+            else:
+
+                report += "Both attacks clashed! 0 DMG.\n"
+
+        elif move1 == "dodge" and move2 == "dodge":
+
+            h1.health -= 5
+            h2.health -= 5
+
+            report += "Both players dodged! -5 HP each.\n"
+
+        elif move1 == "attack" and move2 == "dodge":
+
+            if random.randint(1, 100) <= h2.dodge:
+
+                report += (
+                    f"{h2.name} dodged "
+                    f"{h1.name}'s attack.\n"
+                )
+
+            else:
+
+                h2.health -= h1.attack
+
+                report += (
+                    f"{h2.name} failed to dodge! "
+                    f"Takes {h1.attack} DMG.\n"
+                )
+
+        elif move1 == "dodge" and move2 == "attack":
+
+            if random.randint(1, 100) <= h1.dodge:
+
+                report += (
+                    f"{h1.name} dodged "
+                    f"{h2.name}'s attack.\n"
+                )
+
+            else:
+
+                h1.health -= h2.attack
+
+                report += (
+                    f"{h1.name} failed to dodge! "
+                    f"Takes {h2.attack} DMG.\n"
+                )
+
+        report += (
+            f"\n{h1.name} HP: {max(0, h1.health)}"
+            f"\n{h2.name} HP: {max(0, h2.health)}\n"
+        )
+
+        return report
+
+    def check_game_over(self):
+
+        return (
+            self.hero1.health <= 0
+            or self.hero2.health <= 0
+        )
+
+    def get_winner(self):
+
+        if self.hero1.health <= 0 and self.hero2.health <= 0:
+            return "DRAW! Both players lost."
+
+        if self.hero1.health <= 0:
+            return f"WINNER: {self.hero2.name}!"
+
+        if self.hero2.health <= 0:
+            return f"WINNER: {self.hero1.name}!"
+
+        return "DRAW!"
+
+    def close_connections(self):
+
+        for player in (self.player1, self.player2):
+
+            conn = player["connection"]
+
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def run(self):
+
+        print(
+            f"[BATTLE {self.match_point}] Starting battle."
+        )
+
         try:
-            with battle_lock:
-                if current_round_moves[player_token] is not None:
-                    time.sleep(0.1)
-                    continue
 
-            conn.send("CHOOSE_MOVE".encode())
+            self.send_message(
+                self.player1,
+                f"=== BATTLE START ===\n"
+                f"Opponent: {self.hero2.name}"
+            )
 
-            data = conn.recv(1024)
+            self.send_message(
+                self.player2,
+                f"=== BATTLE START ===\n"
+                f"Opponent: {self.hero1.name}"
+            )
 
-            if not data:
-                break
+            while not self.check_game_over():
 
-            move = data.decode().strip().lower()
+                print(
+                    f"[BATTLE {self.match_point}] "
+                    "Waiting for moves..."
+                )
 
-            with battle_lock:
-                current_round_moves[player_token] = move
-                print(f"[BATTLE] Player {name} chose: {move} (Hidden from opponent)")
+                move1, move2 = (
+                    self.receive_moves_simultaneously()
+                )
 
-                tokens = list(current_round_moves.keys())
-                move1 = current_round_moves[tokens[0]]
-                move2 = current_round_moves[tokens[1]]
+                print(
+                    f"[BATTLE {self.match_point}] "
+                    f"{move1} vs {move2}"
+                )
 
-                if move1 is not None and move2 is not None:
-                    print("[BATTLE] Both players made a move! Calculating results...")
+                report = self.execute_round_logic(
+                    move1,
+                    move2
+                )
 
-                    execute_round_logic(tokens[0], tokens[1], move1, move2)
-                
-                    current_round_moves[tokens[0]] = None
-                    current_round_moves[tokens[1]] = None
+                self.send_message(self.player1, report)
+                self.send_message(self.player2, report)
 
-                    print("[BATTLE] Round processed. Moves reset for next round.")
+            winner = self.get_winner()
 
-        except Exception as e:
-            print(f"[BATTLE] Error handling player {name}: {e}")
-            break
+            for player in (self.player1, self.player2):
 
-    print(f"[BATTLE] Player {name} disconnected from battle instance.")
-    conn.close()
+                self.send_message(
+                    player,
+                    "=== GAME OVER ==="
+                )
 
-authenticated_count = 0
+                self.send_message(player, winner)
 
-while authenticated_count < 2:
-    conn, addr = battle_server.accept()
+            print(
+                f"[BATTLE {self.match_point}] "
+                f"Finished: {winner}"
+            )
 
-    try:
-        token_data = conn.recv(1024)
-        received_token = token_data.decode().strip()
+        except TimeoutError as error:
 
-        if received_token in expected_players and expected_players[received_token]["conn"] is None:
-            expected_players[received_token]["conn"] = conn
-            authenticated_count += 1
+            print(
+                f"[BATTLE {self.match_point}] "
+                f"Timeout: {error}"
+            )
 
-            player_name = expected_players[received_token]["name"]
-            print(f"[BATTLE] Player '{player_name}' authenticated successfully from {addr}!!!")
+            for player in (self.player1, self.player2):
 
-            conn.send("AUTH_OK".encode())
+                try:
+                    self.send_message(
+                        player,
+                        "=== GAME OVER ==="
+                    )
+                    self.send_message(
+                        player,
+                        "GAME OVER: TIMEOUT"
+                    )
+                except OSError:
+                    pass
 
-        else:
-            print(f"[BATTLE] Unauthorized connection attempt from {addr}. Disconnecting.")    
-            conn.send("AUTH_FAILED".encode())
-            conn.close()
-    
-    except Exception as e:
-        print(f"[BATTLE] Connection error during authentication: {e}")
-        conn.close()
+        except (ConnectionError, OSError, ValueError) as error:
 
-for token in expected_players.keys():
-    thread = threading.Thread(target=handle_battle_client, args=(token,))
-    thread.start()
+            print(
+                f"[BATTLE {self.match_point}] "
+                f"Connection error: {error}"
+            )
 
-print("[BATTLE] Both players connected! Starting battle threads...")
+        except Exception as error:
 
+            print(
+                f"[BATTLE {self.match_point}] "
+                f"Unexpected error: {error}"
+            )
+
+            raise
+
+        finally:
+
+            self.close_connections()
+
+            print(
+                f"[BATTLE {self.match_point}] "
+                "Connections closed."
+            )

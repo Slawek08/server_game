@@ -1,77 +1,302 @@
-import socket 
+
+import socket
 import json
-import secrets
-import subprocess
 import threading
+
 from hero import Hero
+from server_battle import ServerBattle
 
-HOST = '0.0.0.0'
-PORT = 8080
-CURRENT_MATCH_PORT = 25000
-queue_lock = threading.Lock()
-queue = []
 
-def gamer_service(conn, addr):
-    print(f"Someone went to lobby: {addr}")
-    try:
-        bajt_data = conn.recv(2048)
-        text_json = bajt_data.decode()
+HOST = "0.0.0.0"
+PORT = 5555
 
-        hero = Hero.from_json(text_json)
 
-        if hero.attack > 100 or hero.attack <= 0:
-            print(f"Attack should be  between 1 and 100 !!!")
+class GameService:
+
+    __current_match_point = 1
+
+    def __init__(self):
+
+        self.queue = []
+        self.queue_lock = threading.Lock()
+
+        self.running = True
+
+    @classmethod
+    def __get_next_match_point(cls):
+
+        point = cls.__current_match_point
+        cls.__current_match_point += 1
+
+        return point
+
+    @staticmethod
+    def __validate_hero(hero):
+
+        if hero is None:
+            raise ValueError("Hero is missing")
+
+        if not isinstance(hero.name, str) or not hero.name.strip():
+            raise ValueError("Invalid hero name")
+
+        if not isinstance(hero.attack, (int, float)):
+            raise ValueError("Invalid hero attack")
+
+        if hero.attack <= 0:
+            raise ValueError("Attack must be positive")
+
+        if not isinstance(hero.health, (int, float)):
+            raise ValueError("Invalid hero health")
+
+        if hero.health <= 0:
+            raise ValueError("Health must be positive")
+
+        if not isinstance(hero.dodge, (int, float)):
+            raise ValueError("Invalid hero dodge")
+
+        if not 0 <= hero.dodge <= 100:
+            raise ValueError("Dodge must be between 0 and 100")
+
+    @staticmethod
+    def __receive_line(conn):
+
+        data = bytearray()
+
+        while True:
+
+            chunk = conn.recv(1)
+
+            if not chunk:
+                raise ConnectionError("Client disconnected")
+
+            if chunk == b"\n":
+                break
+
+            data.extend(chunk)
+
+            if len(data) > 100:
+                raise ValueError("Message too large")
+
+        return data.decode("utf-8").strip()
+
+    @staticmethod
+    def __send_error(conn, message):
+
+        response = {
+            "type": "ERROR",
+            "error": message
+        }
+
+        try:
+            conn.sendall(
+                (json.dumps(response) + "\n").encode("utf-8")
+            )
+        except OSError:
+            pass
+
+    def __remove_from_queue(self, conn):
+
+        with self.queue_lock:
+
+            self.queue = [
+                player for player in self.queue
+                if player["connection"] is not conn
+            ]
+
+    @staticmethod
+    def __close_connection(conn):
+
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+        try:
             conn.close()
-            return
+        except OSError:
+            pass
 
-        print(f"Registration went succesfull:\n Hero name: {hero.name}\n attack: {hero.attack}")
+    def gamer_service(self, conn, addr):
 
-        with queue_lock:
-            queue.append({"connection": conn, "hero": hero})
-            print(f"Added to queue. Current queue length: {len(queue)}")
+        print(f"[LOBBY] New connection: {addr}")
 
-            if len(queue) >= 2:
-                player1 = queue.pop(0)
-                player2 = queue.pop(0)
+        player = None
+        player1 = None
+        player2 = None
 
-                global CURRENT_MATCH_PORT
-                match_port = CURRENT_MATCH_PORT
-                CURRENT_MATCH_PORT += 1
+        try:
 
-                token1 = secrets.token_hex(8)
-                token2 = secrets.token_hex(8)
+            conn.settimeout(120)
 
-                print(f"Pair found! Creating match on port {match_port}")
+            received_data = self.__receive_line(conn)
 
-                hero1_json = player1["hero"].to_json()
-                hero2_json = player2["hero"].to_json()
+            try:
+                hero_data = json.loads(received_data)
+            except json.JSONDecodeError as error:
+                raise ValueError("Invalid JSON") from error
 
-                subprocess.Popen([
-                    "python", "server_battle.py",
-                    str(match_port),
-                    token1, token2,
-                    hero1_json, hero2_json
-                ])
-                
-                msg_p1 = json.dumps({"port": match_port, "token": token1})
-                player1["connection"].send(msg_p1.encode())
-                player1["connection"].close()
+            if not isinstance(hero_data, dict):
+                raise ValueError("Hero data must be a JSON object")
 
-                msg_p2 = json.dumps({"port": match_port, "token": token2})
-                player2["connection"].send(msg_p2.encode())
-                player2["connection"].close()
-                print(f"Rddirected both players to port {match_port} and closed lobby connections")
+            hero = Hero.from_json(received_data)
 
-    except Exception as e:
-        print(f"Error {addr}: {e}")
-        conn.close()
+            self.__validate_hero(hero)
 
-server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-server.bind((HOST, PORT))
-server.listen()
-print(f"Lobby is running on port {PORT}...")
+            print(
+                f"[LOBBY] Registered player: {hero.name}, "
+                f"attack: {hero.attack}"
+            )
 
-while True:
-    conn, addr = server.accept()
-    thread = threading.Thread(target=gamer_service, args=(conn, addr))
-    thread.start()
+            player = {
+                "connection": conn,
+                "hero": hero,
+                "buffer": bytearray()
+            }
+
+            with self.queue_lock:
+
+                self.queue.append(player)
+
+                print(
+                    f"[LOBBY] Players in queue: "
+                    f"{len(self.queue)}"
+                )
+
+                if len(self.queue) >= 2:
+
+                    player1 = self.queue.pop(0)
+                    player2 = self.queue.pop(0)
+
+                    match_point = self.__get_next_match_point()
+
+            if player1 is not None and player2 is not None:
+
+                print(
+                    f"[LOBBY] Match {match_point}: "
+                    f"{player1['hero'].name} vs "
+                    f"{player2['hero'].name}"
+                )
+
+                try:
+
+                    match_message = (
+                        json.dumps({
+                            "type": "MATCH_FOUND"
+                        }) + "\n"
+                    ).encode("utf-8")
+
+                    player1["connection"].sendall(match_message)
+                    player2["connection"].sendall(match_message)
+
+                    battle = ServerBattle(
+                        match_point,
+                        player1,
+                        player2
+                    )
+
+                    battle_thread = threading.Thread(
+                        target=battle.run,
+                        daemon=True,
+                        name=f"Battle-{match_point}"
+                    )
+
+                    battle_thread.start()
+
+                    print(
+                        f"[LOBBY] Battle {match_point} started"
+                    )
+
+                except Exception:
+
+                    self.__close_connection(
+                        player1["connection"]
+                    )
+
+                    self.__close_connection(
+                        player2["connection"]
+                    )
+
+                    raise
+
+        except (ValueError, TypeError, KeyError) as error:
+
+            print(
+                f"[LOBBY] Invalid player data from "
+                f"{addr}: {error}"
+            )
+
+            self.__send_error(conn, str(error))
+
+            self.__remove_from_queue(conn)
+            self.__close_connection(conn)
+
+        except (ConnectionError, OSError, socket.timeout) as error:
+
+            print(
+                f"[LOBBY] Connection error from "
+                f"{addr}: {error}"
+            )
+
+            self.__remove_from_queue(conn)
+            self.__close_connection(conn)
+
+        except Exception as error:
+
+            print(
+                f"[LOBBY] Unexpected error from "
+                f"{addr}: {error}"
+            )
+
+            self.__remove_from_queue(conn)
+            self.__close_connection(conn)
+
+    def start_server(self):
+
+        server = socket.socket(
+            socket.AF_INET,
+            socket.SOCK_STREAM
+        )
+
+        server.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1
+        )
+
+        server.bind((HOST, PORT))
+        server.listen()
+
+        print(
+            f"[LOBBY] Server running on "
+            f"{HOST}:{PORT}"
+        )
+
+        try:
+
+            while self.running:
+
+                conn, addr = server.accept()
+
+                client_thread = threading.Thread(
+                    target=self.gamer_service,
+                    args=(conn, addr),
+                    daemon=True,
+                    name=f"Client-{addr}"
+                )
+
+                client_thread.start()
+
+        except KeyboardInterrupt:
+
+            print("\n[LOBBY] Server shutting down.")
+
+        finally:
+
+            self.running = False
+            server.close()
+
+
+if __name__ == "__main__":
+
+    game_service = GameService()
+    game_service.start_server()

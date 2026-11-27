@@ -1,93 +1,157 @@
 import socket
 import json
+
 from hero import Hero
 
-LOBBY_HOST = "127.0.0.1"
-LOBBY_PORT = 8080
 
-def run_client():
+LOBBY_HOST = "127.0.0.1"
+LOBBY_PORT = 5555
+
+SOCKET_TIMEOUT = 120
+
+
+def create_hero():
     print("=== WELCOME ===")
-    name = input("Enter your Hero name: ")
+
+    name = input("Enter your Hero name: ").strip()
+
+    while not name:
+        print("Name cannot be empty!")
+        name = input("Enter your Hero name: ").strip()
 
     while True:
         try:
             attack = int(input("Enter attack value (1-100): "))
-            if 1 <= attack <= 100:
-                break
-            print("Attack must be between 1 and 100!")
-        except ValueError:
-            print("Please enter a valid number.")
-    
-    my_hero = Hero(name=name, attack=attack)
-    hero_json = my_hero.to_json()
 
-    print(f"\nConnecting to Lobby on port {LOBBY_PORT}")
-    lobby_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if not 1 <= attack <= 100:
+                print("Attack must be between 1 and 100!")
+                continue
 
-    try:
-        lobby_sock.connect((LOBBY_HOST, LOBBY_PORT))
-        lobby_sock.send(hero_json.encode())
+            return Hero(name=name, attack=attack)
 
-        print("Character sent! Waiting for a opponent to join...")
+        except ValueError as error:
+            print(f"Invalid attack: {error}")
 
-        response_bytes = lobby_sock.recv(1024)
-        if not response_bytes:
-            print("Disconnected from lobby. Check if your stats were valid.")
-            return
 
-        match_data = json.loads(response_bytes.decode())
-        match_port = match_data["port"]
-        my_token = match_data["token"]
+def send_message(connection, message):
+    clean_message = message.replace("\r", "").replace("\n", "")
+    connection.write(clean_message + "\n")
+    connection.flush()
 
-    except Exception as e:
-        print(f"Lobby connection error: {e}")
-        return
-    finally:
-        lobby_sock.close()
 
-    print(f"\n[MATCHMAKER] Match found! Redirecting to port {match_port}...")
+def receive_message(connection):
+    message = connection.readline()
 
-    battle_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if not message:
+        raise ConnectionError("Server disconnected")
+
+    return message.rstrip("\r\n")
+
+
+def run_client():
+    client_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    connection = None
 
     try:
-        battle_sock.connect((LOBBY_HOST, match_port))
-        battle_sock.send(my_token.encode())
-    
-        auth_status = battle_sock.recv(1024).decode()
-        if auth_status != "AUTH_OK":
-            print("[BATTLE] Authentication failed! Access denied.")
-            battle_sock.close()
+        my_hero = create_hero()
+        hero_json = my_hero.to_json()
+
+        print("\nConnecting to Lobby...")
+        client_sock.connect((LOBBY_HOST, LOBBY_PORT))
+        client_sock.settimeout(SOCKET_TIMEOUT)
+
+        connection = client_sock.makefile("rw", encoding="utf-8")
+
+        send_message(connection, hero_json)
+        print("\nCharacter sent!")
+        print("Waiting for an opponent...")
+
+        match_data = None
+        while True:
+            response = receive_message(connection)
+
+            if not response.strip():
+                continue
+
+            try:
+                parsed = json.loads(response)
+                if isinstance(parsed, dict):
+                    match_data = parsed
+                    break
+                else:
+                    print(f"[LOBBY] {response}")
+            except json.JSONDecodeError:
+                print(f"[LOBBY] {response}")
+
+        if match_data.get("type") == "ERROR":
+            print(
+                "[CLIENT] Matchmaking error:",
+                match_data.get("error", "Unknown error")
+            )
             return
-        
-        print("[BATTLE] Connected and verified! Waiting for the match to start...")
+
+        if match_data.get("type") != "MATCH_FOUND":
+            print("[CLIENT] Unexpected response:", match_data)
+            return
+
+        print("\n[MATCHMAKER] Opponent found!")
+        print("[BATTLE] Waiting for the match to start...")
 
         while True:
-            server_msg = battle_sock.recv(2048).decode()
-            if not server_msg:
-                print("\n[BATTLE] Server closed connection.")
-                break
+            server_msg = receive_message(connection)
 
-            if "CHOOSE_MOVE" in server_msg:
+            if server_msg == "CHOOSE_MOVE":
+                print("\n=== YOUR TURN ===")
+
                 while True:
                     move = input("Your move (attack / dodge): ").strip().lower()
-                    if move in ["attack", "dodge"]:
-                        break
-                    print("Invalid move! Type 'attack' or 'dodge'.")
 
-                battle_sock.send(move.encode())
-                print("Move submitted. Waiting for opponent...")
+                    if move in ("attack", "dodge"):
+                        break
+
+                    print("Invalid move! Choose attack or dodge.")
+
+                send_message(connection, move)
+                print(f"[CLIENT] Move submitted: {move}")
+                print("[CLIENT] Waiting for opponent...")
+
+            elif server_msg == "=== GAME OVER ===":
+                print("\n=== GAME OVER ===")
+                winner = receive_message(connection)
+                print(winner)
+                break
 
             else:
                 print(server_msg)
 
-                if "=== GAME OVER ===" in server_msg:
-                    print("Thank you for playing!")
-                    break
+        print("\nThank you for playing!")
 
-    except Exception as e:
-        print(f"Battle connection error: {e}")
+    except socket.timeout:
+        print("\n[CLIENT] Connection timeout. Server did not respond in time.")
+
+    except KeyboardInterrupt:
+        print("\n[CLIENT] Game interrupted by user.")
+
+    except (ConnectionError, OSError) as error:
+        print(f"\n[CLIENT] Connection error: {error}")
+
+    except (ValueError, TypeError) as error:
+        print(f"\n[CLIENT] Data error: {error}")
+
     finally:
-        battle_sock.close()
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+        try:
+            client_sock.close()
+        except OSError:
+            pass
+
+        print("[CLIENT] Connection closed.")
+
 
 if __name__ == "__main__":
     run_client()
